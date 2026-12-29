@@ -9,6 +9,7 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -18,6 +19,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.drawToBitmap
 import androidx.lifecycle.lifecycleScope
@@ -40,6 +42,7 @@ class MainActivity : ComponentActivity() {
   /** Short name of the paired Hermes host, or null when this phone isn't paired. */
   private val pairedHost = MutableStateFlow<String?>(null)
   private val showSettings = MutableStateFlow(false)
+  private val warnNoNotification = MutableStateFlow(false)
   private var demoJob: Job? = null
   private var preview: MediaPlayer? = null
   private var previewJob: Job? = null
@@ -75,6 +78,22 @@ class MainActivity : ComponentActivity() {
         val host by pairedHost.collectAsState()
         val settingsOpen by showSettings.collectAsState()
         ScreenRequestPrompt()
+        val warn by warnNoNotification.collectAsState()
+        if (warn) {
+          NotificationsOffDialog(
+            onSettings = {
+              warnNoNotification.value = false
+              startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+              )
+            },
+            onCallAnyway = {
+              warnNoNotification.value = false
+              connectCall()
+            },
+            onDismiss = { warnNoNotification.value = false },
+          )
+        }
         VesselApp(
           host = host,
           showSettings = settingsOpen,
@@ -392,7 +411,19 @@ class MainActivity : ComponentActivity() {
     if (missing.isEmpty()) startCall() else permissions.launch(missing.toTypedArray())
   }
 
+  /** False when the call notification, and its hang-up button, would not be shown. */
+  private fun canShowCallNotification(): Boolean {
+    val nm = NotificationManagerCompat.from(this)
+    if (!nm.areNotificationsEnabled()) return false
+    return nm.getNotificationChannelCompat("talk")?.importance != NotificationManagerCompat.IMPORTANCE_NONE
+  }
+
   private fun startCall() {
+    if (canShowCallNotification()) connectCall() else warnNoNotification.value = true
+  }
+
+  private fun connectCall() {
+    if (TalkState.running.value) return
     haptic(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY)
     TalkState.status.value = "connecting"
     TalkService.start(this)

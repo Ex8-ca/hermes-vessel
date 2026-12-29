@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+  <shortcut
+    android:shortcutId="disconnect"
+    android:enabled="true"
+    android:icon="@drawable/ic_call_end"
+    android:shortcutShortLabel="@string/shortcut_disconnect">
+    <intent
+      android:action="android.intent.action.VIEW"
+      android:targetPackage="com.chillygeek.hermesvessel"
+      android:targetClass="com.chillygeek.hermesvessel.DisconnectActivity" />
+  </shortcut>
+</shortcuts>

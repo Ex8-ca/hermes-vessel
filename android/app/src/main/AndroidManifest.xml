@@ -37,7 +37,16 @@
         <category android:name="android.intent.category.BROWSABLE" />
         <data android:scheme="hermesvessel" android:host="pair" />
       </intent-filter>
+      <meta-data android:name="android.app.shortcuts" android:resource="@xml/shortcuts" />
     </activity>
+
+    <!-- Target of the "Disconnect" app shortcut. Not exported: only the launcher's shortcut can reach it. -->
+    <activity
+      android:name=".DisconnectActivity"
+      android:exported="false"
+      android:taskAffinity=""
+      android:excludeFromRecents="true"
+      android:theme="@android:style/Theme.NoDisplay" />
 
     <!-- Own empty task + translucent: approving a screenshot from another app returns to THAT app, so it is
          the screen that gets captured (not Vessel's main window brought forward by the prompt). -->
