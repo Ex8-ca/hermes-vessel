@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,12 +145,14 @@ class TalkService : Service() {
     val openIntent = PendingIntent.getActivity(
       this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
     )
+    // CallStyle stays put on Android 14+, where a plain ongoing notification can be swiped away.
+    // It brings its own hang-up button.
+    val hermes = Person.Builder().setName("Hermes").setImportant(true).build()
     val notification: Notification = NotificationCompat.Builder(this, "talk")
       .setSmallIcon(R.drawable.ic_notification)
-      .setContentTitle("Talking with Hermes")
       .setContentText("Tap to open")
       .setContentIntent(openIntent)
-      .addAction(0, "End call", stopIntent)
+      .setStyle(NotificationCompat.CallStyle.forOngoingCall(hermes, stopIntent))
       .setOngoing(true)
       .setCategory(NotificationCompat.CATEGORY_CALL)
       .build()
