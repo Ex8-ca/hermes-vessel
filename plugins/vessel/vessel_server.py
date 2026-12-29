@@ -7,7 +7,7 @@ Architecture (one phone conversation):
                                                            +--HTTP-->  Hermes API server (/v1/runs)
 
 * The OpenAI session is minted with the user's ChatGPT/Codex sign-in through
-  Hermes's ``credentialed_provider_request``; this module never sees that token,
+  the Hermes plugin SDK's signed HTTP request; this module never sees that token,
   only the short-lived client secret the mint returns.
 * The realtime model is Hermes's ears and mouth, and speaks as Hermes. Anything that
   needs tools, memory, files or current facts runs as a real Hermes agent turn through
@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 import wave
 from datetime import datetime
@@ -63,13 +64,16 @@ USE_TOOLS_TOOL = {
 # --------------------------------------------------------------------------- storage
 
 
-def _data_dir() -> Path:
-    try:
-        from plugins.plugin_storage import plugin_data_dir
+_services: Any = None  # hermes_sdk Services; None only in tests, outside Hermes
 
-        path = Path(plugin_data_dir("vessel"))
-    except Exception:  # pragma: no cover - outside Hermes
-        path = Path.home() / ".hermes" / "plugin-data" / "vessel"
+
+def configure(services: Any) -> None:
+    global _services
+    _services = services
+
+
+def _data_dir() -> Path:
+    path = Path(_services.data_dir) if _services else _hermes_home() / "plugin-data" / "vessel"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -121,12 +125,7 @@ def _read_head(path: Path, limit: int) -> str:
 
 
 def build_instructions() -> str:
-    try:
-        from hermes_constants import get_hermes_home
-
-        home = Path(get_hermes_home())
-    except Exception:  # pragma: no cover
-        home = Path.home() / ".hermes"
+    home = _hermes_home()
     soul = _read_head(home / "SOUL.md", 3500)
     user = ""
     for candidate in (home / "memories" / "USER.md", home / "USER.md"):
@@ -292,20 +291,16 @@ def humanize_retry(message: str) -> str:
 
 
 def mint_client_secret(voice: Optional[str] = None) -> str:
-    """Mint a short-lived OpenAI Realtime secret with the user's Codex sign-in.
-
-    Called from this plugin's own frame (credentialed_provider_request identifies
-    the caller by stack location), so always invoke it directly or through
-    asyncio.to_thread(mint_client_secret), never via a bare executor hand-off of
-    the core helper.
-    """
-    from hermes_cli.plugin_provider_requests import ProviderNotSignedIn, credentialed_provider_request
+    """Mint a short-lived OpenAI Realtime secret with the user's Codex sign-in, which Hermes attaches."""
+    if _services is None:
+        raise VesselError("Vessel needs to run inside Hermes")
+    from hermes_sdk.services import HttpError
 
     try:
-        response = credentialed_provider_request(
-            "openai-codex", "POST", CLIENT_SECRETS_URL, json={"session": build_session(voice)}, timeout=30.0
+        response = _services.http.request(
+            "POST", CLIENT_SECRETS_URL, auth="openai-codex", json={"session": build_session(voice)}, timeout=30.0
         )
-    except ProviderNotSignedIn as exc:
+    except HttpError as exc:
         raise VesselError(str(exc)) from None
     if response.status != 200:
         raise VesselError(f"OpenAI refused the voice session ({response.status}): {response.text[:300]}")
@@ -322,36 +317,17 @@ def mint_client_secret(voice: Optional[str] = None) -> str:
 
 
 def _hermes_home() -> Path:
-    try:
-        from hermes_constants import get_hermes_home
-
-        return Path(get_hermes_home())
-    except Exception:  # pragma: no cover
-        return Path.home() / ".hermes"
+    return Path(_services.profile_home) if _services else Path.home() / ".hermes"
 
 
 def _api_server_key() -> str:
-    """The gateway API key, read through Hermes (process scope first, then the profile's own secrets)."""
-    names = ("VESSEL_API_SERVER_KEY", "API_SERVER_KEY")
-    try:
-        from agent.secret_scope import get_secret
-
-        for name in names:
-            value = (get_secret(name) or "").strip()
-            if value:
-                return value
-    except Exception:  # noqa: BLE001 - fall through to the profile scope
-        pass
-    try:
-        from agent.secret_scope import build_profile_secret_scope
-
-        scope = build_profile_secret_scope(_hermes_home())
-        for name in names:
-            value = (scope.get(name) or "").strip()
-            if value:
-                return value
-    except Exception:  # noqa: BLE001
-        pass
+    """The gateway API key, from the secrets this plugin declares in plugin.yaml."""
+    if _services is None:
+        return ""
+    for name in ("VESSEL_API_SERVER_KEY", "API_SERVER_KEY"):
+        value = (_services.secrets.get(name) or "").strip()
+        if value:
+            return value
     return ""
 
 
@@ -927,12 +903,26 @@ def _setup_logging() -> None:
     log.setLevel(logging.INFO)
 
 
-def cli_serve(host: str, port: int) -> int:
+def cli_serve(host: str, port: int, wait=None) -> int:
+    """Serve until `wait` returns (Ctrl-C). The loop runs on its own thread; `wait` needs the caller's."""
     from aiohttp import web
 
     _setup_logging()
     log.info("vessel server on http://%s:%d (model %s, voice %s)", host, port, MODEL, VOICE)
-    web.run_app(make_app(), host=host, port=port, print=None)
+    loop = asyncio.new_event_loop()
+    runner = web.AppRunner(make_app())
+    loop.run_until_complete(runner.setup())
+    loop.run_until_complete(web.TCPSite(runner, host, port).start())  # a port in use fails here
+    server = threading.Thread(target=loop.run_forever, daemon=True)
+    server.start()
+    try:
+        (wait or threading.Event().wait)()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
+        loop.call_soon_threadsafe(loop.stop)
+        server.join(5)
     return 0
 
 
@@ -961,7 +951,7 @@ def _print_qr(url: str) -> bool:
 
 
 def cli_local(url: Optional[str] = None, token_file: Optional[str] = None, stt: Optional[str] = None,
-              router: Optional[str] = None, off: bool = False, force: bool = False) -> int:
+              router: Optional[str] = None, off: bool = False, force: bool = False, ask=None) -> int:
     """`hermes vessel local`: write <plugin data>/local.json + the worker token, then check all three servers."""
     import getpass
     import urllib.parse
@@ -983,7 +973,7 @@ def cli_local(url: Optional[str] = None, token_file: Optional[str] = None, stt: 
         if token_file:
             token = Path(token_file).expanduser().read_text().strip()
         else:
-            token = getpass.getpass("Worker token (from install.sh; not shown): ").strip()
+            token = (ask or getpass.getpass)("Worker token (from install.sh; not shown): ").strip()
         if not token:
             print("A token is required.")
             return 2
