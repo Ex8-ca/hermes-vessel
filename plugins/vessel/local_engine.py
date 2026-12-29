@@ -124,7 +124,7 @@ def config() -> dict:
             cfg["duplex_token"] = tf.read_text().strip()
     cfg.setdefault("stt_url", "http://127.0.0.1:9001/v1/audio/transcriptions")
     cfg.setdefault("router_url", "http://127.0.0.1:18081/v1/chat/completions")
-    cfg.setdefault("voice", "HT_ref_audio.wav")
+    cfg.setdefault("voice", "")  # "": the worker's first installed voice (its own default clip is a Chinese speaker)
     return cfg
 
 
@@ -199,6 +199,202 @@ def join_caption(prev: str, nxt: str) -> str:
     return prev + nxt
 
 
+PLAYBACK_LEAD = 0.5  # seconds of reserve before a reply starts playing (0.5 s: no gaps in testing; 0 s: 6 in 5 replies)
+# A reply that already opens like a filler doesn't get another ("Hmm, okay, ...").
+OPENS_WITH_FILLER = re.compile(r"(?i)(?:hey|hi|hello|oh|okay|ok|so|well|hmm+|mm+|sure|right|yeah|yes|no|alright|"
+                               r"one sec|let me|got it|of course|ah)\b")
+
+
+FILLER_WORDS = ["Hmm.", "Mm.", "Okay.", "Right."]  # "So." came out as gibberish; "Well." sounded like a question
+
+
+def load_fillers(voice: str = "") -> dict:
+    """Filler words in one Local voice, recorded by `hermes vessel local`: <plugin data>/local-fillers/<voice>/*.wav
+    (24 kHz mono 16-bit); older setups have one set directly in local-fillers/."""
+    out: dict = {}
+    base = _vs()._data_dir() / "local-fillers"
+    folder = base / voice if voice and (base / voice).is_dir() else base
+    for path in sorted(folder.glob("*.wav")) if folder.is_dir() else []:
+        try:
+            with wave.open(str(path)) as w:
+                if (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (SR_PHONE, 1, 2):
+                    out[path.stem] = w.readframes(w.getnframes())
+        except (wave.Error, OSError):
+            continue
+    return out
+
+
+# ------------------------------------------------------------------ Local voices (one per reference clip)
+
+def voices_file():
+    return _vs()._data_dir() / "local-voices.json"
+
+
+def offered_voices() -> list:
+    """The Local voices for the app's list, as saved by `hermes vessel local` (no network call here)."""
+    try:
+        listed = json.loads(voices_file().read_text())
+    except (OSError, ValueError):
+        return []
+    out = []
+    for v in listed if isinstance(listed, list) else []:
+        vid = re.sub(r"[^a-z0-9_-]", "", str(v.get("id", "")).lower())
+        if not vid:
+            continue
+        kind = "real voice" if v.get("kind") == "real" else "synthetic voice"
+        out.append({"id": f"local-{vid}", "name": f"{v.get('name') or vid} (Local)",
+                    "note": f"{v.get('accent') or 'English'} · {kind} · private, on your GPU",
+                    "tone": "self-hosted", "credit": str(v.get("credit") or "")})
+    return out
+
+
+def pcm_wav24(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR_PHONE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+def trim_silence(pcm: bytes, pad: int = 1200) -> bytes:
+    a = array("h")
+    a.frombytes(pcm[: len(pcm) // 2 * 2])
+    loud = [i for i, v in enumerate(a) if v > 300 or v < -300]
+    return a[max(0, loud[0] - pad): min(len(a), loud[-1] + pad)].tobytes() if loud else b""
+
+
+async def say_once(http, cfg: dict, voice: str, line: str, max_s: float = 12.0) -> bytes:
+    """Have the worker say `line` in `voice` (a fresh session; nobody else may be on a call)."""
+    import aiohttp
+
+    url = str(cfg["duplex_url"])
+    sep = "&" if "?" in url else "?"
+    for wait in (1, 2, 4, 8, 0):  # the worker takes a moment to free itself after the last session (409 meanwhile)
+        try:
+            ws = await http.ws_connect(f"{url}{sep}t={cfg.get('duplex_token', '')}", max_msg_size=0)
+            break
+        except aiohttp.WSServerHandshakeError as exc:  # never str(exc): it holds the URL, token included
+            if exc.status != 409 or not wait:
+                raise RuntimeError(f"the voice worker refused the session (HTTP {exc.status})") from None
+            await asyncio.sleep(wait)
+    async with ws:
+        await ws.send_json({"type": "start", "system": "You are a voice. Speak only English.", "voice": voice})
+        first = await ws.receive(timeout=120)
+        if first.type != aiohttp.WSMsgType.TEXT or json.loads(first.data).get("type") != "ready":
+            raise RuntimeError("the voice worker did not start")
+        await ws.send_json({"type": "inject", "text": f"Say exactly this, then stop: {line}"})
+        audio = pending = b""
+        spoke, quiet = False, 0
+        for _ in range(int(max_s * 10)):
+            await ws.send_bytes(b"\x00" * 3200)  # 100 ms of a silent microphone (16 kHz PCM16)
+            await asyncio.sleep(0.1)
+            while True:
+                try:
+                    msg = await ws.receive(timeout=0.01)
+                except asyncio.TimeoutError:
+                    break
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    pending += msg.data
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    d = json.loads(msg.data)
+                    if d.get("type") == "chunk":
+                        if not d.get("listen"):
+                            audio += pending
+                            spoke, quiet = True, 0
+                        elif spoke:
+                            quiet += 1
+                        pending = b""
+                elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                    raise RuntimeError("the voice worker closed the session")
+            if spoke and quiet >= 2:
+                break
+        return trim_silence(audio)
+
+
+async def heard_text(http, cfg: dict, pcm: bytes) -> str:
+    import aiohttp
+
+    form = aiohttp.FormData()
+    form.add_field("file", pcm_wav24(pcm), filename="check.wav", content_type="audio/wav")
+    form.add_field("model", "whisper-1")
+    form.add_field("language", "en")
+    token = str(cfg.get("duplex_token") or "")
+    async with http.post(cfg["stt_url"], data=form, headers={"Authorization": f"Bearer {token}"} if token else {}) as r:
+        return str((await r.json(content_type=None)).get("text") or "").strip()
+
+
+def _words(text: str) -> list:
+    return re.findall(r"[a-z']+", text.lower().replace("okay", "ok"))
+
+
+def preview_ok(want: list, got: list) -> bool:
+    """The preview said the line: nearly every word, in order, and nothing tacked on (a 4-bit voice sometimes
+    babbles past the end; "how I'd sound" heard as "how I sound" is fine)."""
+    import difflib
+
+    if not want or len(got) > len(want) + 1:
+        return False
+    return difflib.SequenceMatcher(None, want, got).ratio() >= 0.85
+
+
+async def prepare_voices(say=print, force: bool = False) -> list:
+    """For every voice the worker has: record the app's preview line and the filler words in that voice, each
+    checked by Whisper (retried if it came out wrong), then save the list the app shows. Run with no call active."""
+    import aiohttp
+
+    cfg = config()
+    worker = str(cfg["duplex_url"]).replace("ws://", "http://").replace("wss://", "https://").rsplit("/ws", 1)[0]
+    data = _vs()._data_dir()
+    sample_line = _vs().SAMPLE_LINE
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10)) as http:
+        async with http.get(f"{worker}/voices", headers={"Authorization": f"Bearer {cfg.get('duplex_token', '')}"}) as r:
+            if r.status != 200:
+                say(f"  the worker has no voice list (HTTP {r.status}): keeping its default voice")
+                return []
+            voices = (await r.json()).get("voices") or []
+        for v in voices:
+            vid = re.sub(r"[^a-z0-9_-]", "", str(v.get("id", "")).lower())
+            if not vid:
+                continue
+            try:
+                await _prepare_one(http, cfg, data, sample_line, v, vid, say, force)
+            except (RuntimeError, OSError, asyncio.TimeoutError, aiohttp.ClientError) as exc:
+                say(f"  {v.get('name') or vid}: couldn't record ({type(exc).__name__}: {exc}); run it again later")
+    voices_file().write_text(json.dumps(voices, indent=1) + "\n")
+    return voices
+
+
+async def _prepare_one(http, cfg, data, sample_line, v, vid, say, force):
+    """One voice's preview (the app's sample line) and filler words, each checked by Whisper."""
+    sample = data / "voices" / f"local-{vid}.wav"
+    if force or not sample.is_file():
+        want = _words(sample_line)
+        for attempt in range(4):
+            pcm = await say_once(http, cfg, vid, sample_line, max_s=14)
+            got = _words(await heard_text(http, cfg, pcm)) if pcm else []
+            if preview_ok(want, got):
+                sample.parent.mkdir(parents=True, exist_ok=True)
+                sample.write_bytes(pcm_wav24(pcm))
+                break
+        say(f"  {v.get('name') or vid}: preview {'ok' if sample.is_file() else 'FAILED'}")
+    folder = data / "local-fillers" / vid
+    folder.mkdir(parents=True, exist_ok=True)
+    for word in FILLER_WORDS:
+        stem = _words(word)[0]
+        path = folder / f"{stem}.wav"
+        if path.is_file() and not force:
+            continue
+        for attempt in range(3):
+            pcm = await say_once(http, cfg, vid, word, max_s=6)
+            secs = len(pcm) / (2 * SR_PHONE)
+            if pcm and 0.2 <= secs <= 1.2 and _words(await heard_text(http, cfg, pcm)) == [stem]:
+                path.write_bytes(pcm_wav24(pcm))
+                break
+    say(f"  {v.get('name') or vid}: fillers {', '.join(sorted(p.stem for p in folder.glob('*.wav'))) or 'none'}")
+
+
 class Utterances:
     """Cut the mic stream into spoken utterances for Whisper.
 
@@ -254,9 +450,11 @@ class Utterances:
 class LocalSession:
     """One phone call on the local engine. Same phone protocol as PhoneSession (states, captions, transcripts)."""
 
-    def __init__(self, ws):
+    def __init__(self, ws, voice: str = "local"):
         self.ws = ws
         self.cfg = config()
+        if voice.startswith("local-"):
+            self.cfg["voice"] = voice[len("local-"):]  # one of the worker's reference voices
         self.bridge = _vs().HermesBridge()
         self.worker: Any = None
         self.vad = Utterances()
@@ -294,6 +492,10 @@ class LocalSession:
         self.result_text = ""
         self.fixed_numbers = 0     # last turn we made it re-read a result
         self.result_shown = 0      # last turn whose exact result text was put on screen
+        self.lead_buf = bytearray()  # a reply's first audio, held PLAYBACK_LEAD before the phone gets it
+        self.lead_task: Any = None
+        self.fillers = load_fillers(self.cfg.get("voice", "") if voice.startswith("local-") else "")
+        self.last_filler = ""
 
     async def send_json(self, obj: dict) -> None:
         if not self.ws.closed:
@@ -386,6 +588,7 @@ class LocalSession:
                     return
                 if kind == "interrupt":
                     self.drop_until_listen = True
+                    self.drop_unplayed()
                     await self.send_json({"type": "clear"})
                 elif kind == "capabilities":
                     self.screen_enabled = data.get("screenshot") is True
@@ -436,11 +639,7 @@ class LocalSession:
                     await self.send_json({"type": "caption", "delta": joined[len(self.said):]})
                     self.said = joined
                 if audio and not self.drop_until_listen:
-                    if not self.speaking:
-                        self.speaking = True
-                        await self.state("speaking")
-                    if not self.ws.closed:
-                        await self.ws.send_bytes(audio)
+                    await self.play(audio, text)
                 self.quiet_chunks = self.quiet_chunks + 1 if data.get("listen") else 0
                 # One quiet second can be a pause mid-reply; two means the turn is over.
                 if self.quiet_chunks >= 2 or data.get("eot"):
@@ -463,6 +662,7 @@ class LocalSession:
                         self.speaking = False
                         self.last_reply_end, self.turn_at_reply_end = self.mic_end, self.turn
                         if self.vad.in_speech:
+                            self.drop_unplayed()
                             await self.send_json({"type": "clear"})  # The user cut in; drop queued audio.
                         await self.state("listening" if not self.tasks else "thinking")
             elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
@@ -480,10 +680,54 @@ class LocalSession:
         finally:
             self.inflight = max(0, self.inflight - 1)
 
+    async def play(self, audio: bytes, text: str = "") -> None:
+        """Send one second of the voice to the phone. The phone plays audio the moment it arrives, but the voice
+        model takes 0.2 s to over 1 s to make each second, so playing straight away ran dry: 6-9 gaps in 5 replies
+        (the voice cutting in and out). A reply therefore starts with a reserve: a short filler in the same voice
+        ("Hmm,", "Right,") played at once, or, when the reply already opens with one ("Okay", "One sec"), the first
+        audio held PLAYBACK_LEAD (0.5 s: no gaps in testing)."""
+        if not self.speaking:
+            self.speaking = True
+            await self.state("speaking")
+            filler = None if OPENS_WITH_FILLER.match(text.strip()) else self.pick_filler()
+            if filler and not self.ws.closed:
+                await self.ws.send_bytes(filler)
+                await self.ws.send_bytes(audio)
+                return
+            self.lead_buf = bytearray(audio)
+            self.lead_task = asyncio.create_task(self.release_lead())
+        elif self.lead_task is not None and not self.lead_task.done():
+            self.lead_buf.extend(audio)
+        elif not self.ws.closed:
+            await self.ws.send_bytes(audio)
+
+    def pick_filler(self) -> Optional[bytes]:
+        if not self.fillers:
+            return None
+        import random
+
+        names = [n for n in self.fillers if n != self.last_filler] or list(self.fillers)
+        self.last_filler = random.choice(names)
+        return self.fillers[self.last_filler]
+
+    async def release_lead(self) -> None:
+        await asyncio.sleep(PLAYBACK_LEAD)
+        buf, self.lead_buf = bytes(self.lead_buf), bytearray()
+        if buf and not self.ws.closed:
+            await self.ws.send_bytes(buf)
+
+    def drop_unplayed(self) -> None:
+        """Forget audio not yet sent to the phone (a cut or the user cutting in)."""
+        self.held = b""
+        self.lead_buf = bytearray()
+        if self.lead_task is not None and not self.lead_task.done():
+            self.lead_task.cancel()
+        self.lead_task = None
+
     async def cut(self, note: str) -> None:
         """Stop the reply the user is hearing; once the voice goes quiet, give it `note`."""
         self.drop_until_listen = True
-        self.held = b""
+        self.drop_unplayed()
         self.after_quiet = note
         self.last_note = asyncio.get_running_loop().time()
         await self.send_json({"type": "clear"})

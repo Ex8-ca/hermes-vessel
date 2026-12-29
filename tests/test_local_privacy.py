@@ -51,5 +51,43 @@ class LocalPrivacyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.started, ["marin"])
 
 
+class LocalVoiceListTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "local-voices.json").write_text(json.dumps([
+            {"id": "uk_p225", "name": "Alice", "accent": "British", "kind": "real", "credit": "VCTK (CC BY 4.0)"},
+            {"id": "af_heart", "name": "Heart", "accent": "North American", "kind": "synthetic"},
+            {"id": "../evil", "name": "x"}]))
+        le_spec = importlib.util.spec_from_file_location("le_list", Path(__file__).parents[1] / "plugins/vessel/local_engine.py")
+        assert le_spec is not None and le_spec.loader is not None
+        self.le = importlib.util.module_from_spec(le_spec)
+        le_spec.loader.exec_module(self.le)
+        tmp = self.tmp
+
+        class VS:
+            @staticmethod
+            def _data_dir():
+                return tmp
+
+        self.le._VS = VS
+        self.le.available = lambda: True
+        setattr(server, "_local", lambda: self.le)
+
+    def test_each_reference_voice_is_its_own_option(self):
+        ids = [v["id"] for v in server.voices_offered() if v["id"].startswith("local")]
+        self.assertEqual(ids, ["local-uk_p225", "local-af_heart", "local-evil"])  # ids are sanitised
+        alice = next(v for v in server.voices_offered() if v["id"] == "local-uk_p225")
+        self.assertIn("British", alice["note"])
+        self.assertIn("real voice", alice["note"])
+
+    def test_voice_ids(self):
+        self.assertEqual(server.normalize_voice("local-af_heart"), "local-af_heart")
+        self.assertEqual(server.normalize_voice("local"), "local")       # an older app: the first Local voice
+        self.assertIsNone(server.normalize_voice("local-nobody"))       # unknown: refused, never OpenAI
+
+
 if __name__ == "__main__":
     unittest.main()

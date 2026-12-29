@@ -34,6 +34,8 @@ VOICE_REPO="openbmb/MiniCPM-o-4_5"
 VOICE_REV="eb4141de24550a3a1a4082f718be58f46b761728"
 HANDOFF_REPO="BurtleLife/vessel-handoff-MiniCPM5-2B"
 HANDOFF_REV="6b2d78bd1891f96f4c10cae8808f15615ed12d97"
+VOICES_REPO="BurtleLife/vessel-local-voices"  # reference voices: VCTK/LibriTTS-R (CC BY 4.0), Kokoro (Apache-2.0)
+VOICES_REV="a7ba041e19594458785868441783d6b0934fc4f3"
 HANDOFF_FILE="MiniCPM5-2B-vessel-handoff-Q6_K.gguf"
 LLAMA_TAG="b12177"
 LLAMA_TGZ="llama-${LLAMA_TAG}-bin-ubuntu-x64.tar.gz"
@@ -98,6 +100,23 @@ fi
 chmod 600 "$DIR/worker_token"
 TOKEN="$(cat "$DIR/worker_token")"
 
+say "Voices ($VOICES_REPO @ ${VOICES_REV:0:10}): North American and British, real and synthetic"
+env -u PYTHONPATH "$DIR/.venv/bin/hf" download "$VOICES_REPO" --repo-type dataset --revision "$VOICES_REV" \
+  --include "*.wav" "voices.json" "README.md" --local-dir "$DIR/voices" >/dev/null || die "couldn't download the voices"
+(cd "$DIR/voices" && sha256sum -c --quiet - <<'SUMS') || die "the voices failed their checksums"
+a045771155c36a39a128a1aed9b912951968a466458dc0316a0c993321c5524a  af_bella.wav
+b7fd729e6a7d42f2cb45fd88fee7c7af601dfd0fa3455fe0cdadf295710c5d57  af_heart.wav
+6651823d6fddff08ebf95f07539fff76ac343d02719dcd19647ac8848a619f06  bf_emma.wav
+743bb8bbe2e9b7c9701e64cbc1f7acae97ea9e1c5f173b9b267a94ca3cbea97c  bf_isabella.wav
+241e6a1daa24cc354139af78ad5a9d15729723dc2f3654b1dca1231b4b977d10  na_6319.wav
+23fe6ae885b6ebe039eee4ed312f1fa2ef55eed901adca7bb3ec31e6abb096d7  na_7850.wav
+d0c94c533c7677d25454570070e87d58798f279c9e9584bf180de78d35b089e6  na_84.wav
+5f173a6d924933ff86db6a27fd4b5a9f9070f03a609d64879839d55af7cb4b3f  uk_p225.wav
+96397d3c18eff603de0f0d56e1d73d447132538431aa28d921e6612df8b5444a  uk_p257.wav
+3d5543c473f75be99eea63c287118a6ad81d1f40b66e8088ce6e933b96a7ba86  uk_p268.wav
+079ae6a7105d87407a95f3d05c20e9b524a9b839611a2fceb070ff264c992710  voices.json
+SUMS
+
 # CPU placement. The hand-off model on the same cores as the voice worker made the voice fall behind real time
 # (measured: chunks 0.28 -> 0.74 s, stalls of 2-3 s). On a hybrid CPU (Intel P/E cores: different max clocks), give
 # the hand-off model the slower cores and the voice the faster ones; everywhere, run the hand-off model at low
@@ -120,7 +139,7 @@ if [ "$NSLOW" -ge 2 ] && [ "$NFAST" -ge 4 ]; then
 else
   THREADS=$(( $(nproc) / 4 )); [ "$THREADS" -ge 2 ] || THREADS=2
 fi
-VOICE_ARGS="--model $DIR/MiniCPM-o-4_5 --quant $QUANT --host $LISTEN --port 8797 --token-file $DIR/worker_token"
+VOICE_ARGS="--model $DIR/MiniCPM-o-4_5 --quant $QUANT --host $LISTEN --port 8797 --token-file $DIR/worker_token --voices $DIR/voices"
 [ "$MAX_GIB" != 0 ] && VOICE_ARGS="$VOICE_ARGS --max-gpu-gib $MAX_GIB"
 
 if [ "$SERVICES" = 1 ]; then

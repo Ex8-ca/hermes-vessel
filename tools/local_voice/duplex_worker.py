@@ -3,7 +3,7 @@
 Runs on the machine with the GPU (tested: RTX 3090, bf16, ~21 GB). One conversation at a time.
 
 Protocol (ws://HOST:PORT/ws?t=TOKEN):
-  client -> worker  JSON {"type": "start", "system": "...", "voice": "<ref wav name>"}   (first message)
+  client -> worker  JSON {"type": "start", "system": "...", "voice": "<ref wav name>", "ref_mode": "tts"|"llm"}   (first message)
                     binary: PCM16 little-endian mono 16 kHz, any frame size (the user's mic)
                     JSON {"type": "inject", "text": "RESULT: ...", "retry": true}   (a tool result for the model to
                     speak; retry=false for hints that must not be repeated)
@@ -24,6 +24,7 @@ import logging
 import os
 import secrets
 import time
+from typing import Optional
 from pathlib import Path
 
 import numpy as np
@@ -31,10 +32,14 @@ from aiohttp import WSMsgType, web
 
 log = logging.getLogger("duplex")
 SR_IN, SR_OUT = 16000, 24000
+MAX_REF_SECONDS = 6
+REF_MODE = os.environ.get("VESSEL_REF_MODE", "tts")  # "tts": the clip only shapes the sound; "llm": the model hears it too
 # 25 speech tokens per second: up to 8 s to finish a reply's last words (0 turns the fix off, for comparison)
 FINAL_SPEECH_TOKENS = int(os.environ.get("DUPLEX_FINAL_SPEECH_TOKENS", "200"))
 # Up to this many speech tokens per normal step (the model's own is exactly 26 = ~1 s); 0 = the model's default
 STEP_SPEECH_TOKENS = 0  # tried 40 (up to 1.6 s per step): no fewer cut endings, more babble, and slower
+CATCH_UP_AFTER = 52  # speech tokens behind (~2 s) before a mid-reply step voices extra
+CATCH_UP_MAX = 16    # extra speech tokens per step when behind (~0.6 s)
 # Speech tokens per text token, to work out what the last step still owes (measured on this model: see log lines
 # "turn speech: ..." from replies that ended naturally)
 # 12 replies on MiniCPM-o 4.5 (NF4): complete ones 6.6-7.8, the one that lost its ending 5.7. 6.5 only pushes a
@@ -72,19 +77,53 @@ class Duplex:
         self._finish_speech_at_end_of_turn()
         log.info("GPU memory after load: %.1f GiB (quant=%s)", torch.cuda.memory_allocated() / 2**30, quant)
         self.model_dir = Path(model_dir)
+        self.voices_dir: Optional[Path] = None
         log.info("model loaded in %.1fs", time.time() - t)
 
     def voice_path(self, name: str) -> Path:
+        """A reference clip: <voices dir>/<name>.wav (the voices install.sh fetched), else the model's own assets.
+        The model speaks in the voice and accent of this clip (zero-shot cloning)."""
+        stem = Path(name or "").name.removesuffix(".wav")
+        if stem and self.voices_dir and (self.voices_dir / f"{stem}.wav").is_file():
+            return self.voices_dir / f"{stem}.wav"
+        installed = self.voices()
+        if not stem and installed:  # no voice named: the first installed one
+            return self.voices_dir / f"{installed[0]['id']}.wav"
         assets = self.model_dir / "assets"
         p = assets / Path(name or "HT_ref_audio.wav").name
-        return p if p.is_file() else assets / "HT_ref_audio.wav"
+        if p.is_file():
+            return p
+        first = self.voices()  # the default: the first installed voice (the model's own clip is a Chinese speaker)
+        return self.voices_dir / f"{first[0]['id']}.wav" if first else assets / "HT_ref_audio.wav"
 
-    def start(self, system: str, voice: str):
+    def voices(self) -> list:
+        """Installed voices: <voices dir>/voices.json [{id, name, accent, kind, credit, license}] with <id>.wav."""
+        if not self.voices_dir or not (self.voices_dir / "voices.json").is_file():
+            return []
+        try:
+            listed = json.loads((self.voices_dir / "voices.json").read_text())
+        except ValueError:
+            return []
+        return [v for v in listed if isinstance(v, dict) and (self.voices_dir / f"{v.get('id')}.wav").is_file()]
+
+    def start(self, system: str, voice: str, ref_mode: str = ""):
         import librosa
 
         self.ref = str(self.voice_path(voice))
-        ref_audio, _ = librosa.load(self.ref, sr=SR_IN, mono=True)
-        self.duplex.prepare(prefix_system_prompt=system, ref_audio=ref_audio, prompt_wav_path=self.ref)
+        mode = ref_mode or REF_MODE
+        if mode == "tts":
+            # The voice's sound comes from the speech decoder's prompt (prompt_wav_path); in duplex mode the language
+            # model's speaker embedding is empty. Giving the language model the clip too only let it hear the clip's
+            # words, and the 4-bit build repeated them ("...stuck out their lowered lips at the small fishes...").
+            self.duplex.prepare(prefix_system_prompt=system, ref_audio=None, prompt_wav_path=self.ref)
+        else:
+            ref_audio, _ = librosa.load(self.ref, sr=SR_IN, mono=True)
+            # The reference is encoded with full attention: a 13 s clip ran a 16 GB card out of memory. 6 s is enough
+            # to copy a voice (the model's own clip is 6 s; 8 s still ran out); install.sh's clips are 6 s or less.
+            ref_audio = ref_audio[: SR_IN * MAX_REF_SECONDS]
+            # The wording the model was trained with, right before the clip, so it is a voice sample, not speech.
+            framed = system.rstrip() + "\n\nClone the voice in the provided audio prompt. Never repeat its words."
+            self.duplex.prepare(prefix_system_prompt=framed, ref_audio=ref_audio, prompt_wav_path=self.ref)
         self.pending, self.last_inject, self.nudge, self.retries, self.spoke_since = None, None, 0, 0, True
         self.spoken = 0
         self.costs: list = []
@@ -98,6 +137,7 @@ class Duplex:
 
     def step(self, chunk: np.ndarray) -> dict:
         t = time.time()
+        injected = len(self.pending or "")
         if self.pending:
             self.duplex.streaming_prefill(audio_waveform=chunk, text_list=[self.pending])
             self.pending, self.nudge, self.spoke_since, self.spoken = None, NUDGE_CHUNKS, False, 0
@@ -125,6 +165,9 @@ class Duplex:
             audio = (np.clip(np.asarray(r["audio_waveform"], dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
         cost = round(time.time() - t, 3)
         self.costs.append(cost)
+        if cost > 1.0:  # slower than real time: the phone may run out of audio
+            log.info("slow step %.2fs: listen=%s eot=%s injected=%d chars text=%r", cost, listen,
+                     bool(r.get("end_of_turn")), injected, (r.get("text") or "")[:40])
         return {"listen": listen, "text": r.get("text") or "", "eot": bool(r.get("end_of_turn")),
                 "cost": cost, "audio": audio}
 
@@ -162,10 +205,18 @@ class Duplex:
                 # It tends to stop at the end-of-text even when it hasn't voiced it all: make it voice what it owes.
                 if SPEECH_PER_TEXT_TOKEN > 0:
                     owed = int(SPEECH_PER_TEXT_TOKEN * turn["text"]) - turn["speech"]
-                    kwargs["min_new_tokens"] = max(0, min(int(owed * 0.85), FINAL_SPEECH_TOKENS - 50))
+                    kwargs["min_new_tokens"] = max(0, min(int(owed * 0.7), FINAL_SPEECH_TOKENS - 50))
                     kwargs["max_new_token"] = max(26, min(FINAL_SPEECH_TOKENS, kwargs["min_new_tokens"] + 50))
                 else:
                     kwargs["max_new_token"] = max(int(kwargs.get("max_new_token") or 0), FINAL_SPEECH_TOKENS)
+            elif (SPEECH_PER_TEXT_TOKEN > 0 and not start
+                  and kwargs.get("min_new_tokens") == kwargs.get("max_new_token") == 26):
+                # Catch up as we go instead of all at the end: a big final step took up to 2.4 s and the phone ran
+                # dry right before the last words. Only when clearly behind (> ~2 s), so there is always text to
+                # voice (an unconditional longer step made it babble).
+                behind = int(SPEECH_PER_TEXT_TOKEN * turn["text"]) - turn["speech"]
+                if behind > CATCH_UP_AFTER:
+                    kwargs["min_new_tokens"] = kwargs["max_new_token"] = 26 + min(CATCH_UP_MAX, behind // 4)
             tokens, kv = generate(*args, **kwargs)
             turn["speech"] += int(tokens.shape[1])
             turn["steps"] += 1
@@ -200,6 +251,11 @@ def make_app(duplex: Duplex, token: str) -> web.Application:
     async def health(_):
         return web.json_response({"ok": True, "busy": busy.locked()})
 
+    async def voices(request):
+        if not secrets.compare_digest(request.headers.get("Authorization", ""), f"Bearer {token}"):
+            return web.Response(status=403)
+        return web.json_response({"voices": duplex.voices()})
+
     async def ws_handler(request):
         if not secrets.compare_digest(request.query.get("t", ""), token):
             return web.Response(status=403)
@@ -217,7 +273,7 @@ def make_app(duplex: Duplex, token: str) -> web.Application:
                         data = json.loads(msg.data)
                         if data.get("type") == "start":
                             await loop.run_in_executor(None, duplex.start, str(data.get("system") or ""),
-                                                       str(data.get("voice") or ""))
+                                                       str(data.get("voice") or ""), str(data.get("ref_mode") or ""))
                             started = True
                             await ws.send_json({"type": "ready"})
                         elif data.get("type") == "inject" and started:
@@ -248,6 +304,7 @@ def make_app(duplex: Duplex, token: str) -> web.Application:
 
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/voices", voices)
     app.router.add_get("/ws", ws_handler)
     return app
 
@@ -255,6 +312,7 @@ def make_app(duplex: Duplex, token: str) -> web.Application:
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
     ap.add_argument("--model", default=os.path.expanduser("~/minicpm-o/MiniCPM-o-4_5"))
+    ap.add_argument("--voices", default="", help="folder of reference voices (voices.json + <id>.wav), from install.sh")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8797)
     ap.add_argument("--token-file", default=os.path.expanduser("~/minicpm-o/worker_token"))
@@ -269,7 +327,10 @@ def main():
     if not tf.exists():
         tf.write_text(secrets.token_urlsafe(24))
         tf.chmod(0o600)
-    web.run_app(make_app(Duplex(args.model, args.quant, args.max_gpu_gib), tf.read_text().strip()), host=args.host, port=args.port, print=None)
+    duplex = Duplex(args.model, args.quant, args.max_gpu_gib)
+    duplex.voices_dir = Path(args.voices) if args.voices else None
+    log.info("voices: %s", ", ".join(v["id"] for v in duplex.voices()) or "the model's default only")
+    web.run_app(make_app(duplex, tf.read_text().strip()), host=args.host, port=args.port, print=None)
 
 
 if __name__ == "__main__":

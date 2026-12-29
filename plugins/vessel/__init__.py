@@ -25,6 +25,7 @@ def _setup(subparser):
     lo.add_argument("--stt", help="speech-to-text URL (default: same host, port 8798)")
     lo.add_argument("--router", help="hand-off model URL (default: same host, port 8799)")
     lo.add_argument("--off", action="store_true", help="remove the Local voice from this server")
+    lo.add_argument("--rerecord", action="store_true", help="record every voice's preview and fillers again")
     subparser.set_defaults(func=_handle)
 
 
@@ -42,7 +43,8 @@ def _handle(args):
     if sub == "pair":
         return cs.cli_pair()
     if sub == "local":
-        return cs.cli_local(url=args.url, token_file=args.token_file, stt=args.stt, router=args.router, off=args.off)
+        return cs.cli_local(url=args.url, token_file=args.token_file, stt=args.stt, router=args.router, off=args.off,
+                            force=args.rerecord)
     print("Usage: hermes vessel <serve|selftest|pair|local>")
     return 2
 

@@ -53,6 +53,66 @@ class AudioTests(unittest.TestCase):
         self.assertEqual(le.wav_bytes(array("h", [0] * 160))[:4], b"RIFF")
 
 
+class PlaybackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_filler_plays_first_unless_the_reply_opens_with_one(self):
+        s = le.LocalSession.__new__(le.LocalSession)
+        sent = []
+
+        class WS:
+            closed = False
+
+            async def send_bytes(self, b):
+                sent.append(b)
+
+        async def state(*a):
+            pass
+
+        s.ws, s.state, s.speaking, s.lead_buf, s.lead_task = WS(), state, False, bytearray(), None
+        s.fillers, s.last_filler = {"hmm": b"H" * 20, "right": b"R" * 20}, ""
+        await s.play(b"A" * 40, "The sky is blue")
+        self.assertEqual(len(sent), 2)                       # filler, then the reply, at once
+        self.assertIn(sent[0], (b"H" * 20, b"R" * 20))
+        s.speaking, sent[:] = False, []
+        await s.play(b"A" * 40, "One sec, let me check.")
+        self.assertEqual(sent, [])                           # opens like a filler: held instead
+        s.drop_unplayed()
+
+    async def test_reply_start_is_held_then_streams(self):
+        s = le.LocalSession.__new__(le.LocalSession)
+        sent, states = [], []
+
+        class WS:
+            closed = False
+
+            async def send_bytes(self, b):
+                sent.append((asyncio.get_running_loop().time(), len(b)))
+
+        async def state(v, *a):
+            states.append(v)
+
+        s.ws, s.state, s.speaking, s.held = WS(), state, False, b""
+        s.lead_buf, s.lead_task, s.fillers, s.last_filler = bytearray(), None, {}, ""
+        t0 = asyncio.get_running_loop().time()
+        await s.play(array("h", [500] * 24000).tobytes())      # first second of a reply
+        await s.play(array("h", [500] * 24000).tobytes())      # second arrives during the hold
+        self.assertEqual(sent, [])
+        await asyncio.sleep(le.PLAYBACK_LEAD + 0.1)
+        self.assertEqual(len(sent), 1)
+        self.assertGreaterEqual(sent[0][0] - t0, le.PLAYBACK_LEAD - 0.01)
+        self.assertEqual(sent[0][1], 96000)                     # both held seconds, together
+        await s.play(array("h", [500] * 24000).tobytes())      # later audio goes straight out
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(states, ["speaking"])
+
+    async def test_cut_drops_held_audio(self):
+        s = le.LocalSession.__new__(le.LocalSession)
+        s.held, s.lead_buf = b"x", bytearray(b"abc")
+        s.lead_task = asyncio.create_task(asyncio.sleep(10))
+        s.drop_unplayed()
+        await asyncio.sleep(0)
+        self.assertEqual((s.held, bytes(s.lead_buf), s.lead_task), (b"", b"", None))
+
+
 class TextTests(unittest.TestCase):
     def test_join_caption_restores_unit_spaces(self):
         acc = ""
@@ -132,6 +192,7 @@ class GuardTests(unittest.IsolatedAsyncioTestCase):
         s.last_user, s.heard, s.heard_turn = "", "", 0
         s.inflight, s.last_note, s.recovered = 0, 0.0, -1
         s.result_turn, s.result_text, s.fixed_numbers, s.result_shown = 0, "", 0, 0
+        s.lead_buf, s.lead_task = bytearray(), None
         s.mic, s.mic_end, s.reply_start, s.last_reply_end, s.turn_at_reply_end = array("h"), 0, 0, 0, -1
 
         async def send_json(obj):
@@ -338,6 +399,15 @@ class WorkerBusyTests(unittest.IsolatedAsyncioTestCase):
             aiohttp.ClientSession = orig
         self.assertIn("busy", s.sent[-1]["message"])
         self.assertNotIn("SECRET-TOKEN", " ".join(logs.output) + json.dumps(s.sent))
+
+
+class PreviewCheckTests(unittest.TestCase):
+    def test_preview_check(self):
+        w = le._words
+        line = w("Hi, it's Hermes. This is how I'd sound when we talk.")
+        self.assertTrue(le.preview_ok(line, w("Hi, it's Hermes. This is how I sound when we talk.")))
+        self.assertFalse(le.preview_ok(line, w("Hi, it's Hermes. This is how it sounds when we talk. Weird hat. Weird chick.")))
+        self.assertFalse(le.preview_ok(line, w("Hi, it's Hermes. This is how I'd say on it, peace, when we talk.")))
 
 
 if __name__ == "__main__":

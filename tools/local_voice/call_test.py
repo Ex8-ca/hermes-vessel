@@ -30,6 +30,7 @@ async def main():
     t0 = time.monotonic()
     got = bytearray()
     replies: list = []  # [arrival time of last audio, bytearray] per reply (audio arriving >2.5 s after the last)
+    arrivals: list = []  # (arrival time, bytes) of every audio frame, to simulate the phone's playback
     log = []
 
     def note(kind, text=""):
@@ -38,7 +39,7 @@ async def main():
         print(line, flush=True)
 
     async with aiohttp.ClientSession() as http:
-        async with http.ws_connect(f"{URL}?t={TOKEN}&voice=local", max_msg_size=0) as ws:
+        async with http.ws_connect(f"{URL}?t={TOKEN}&voice={os.environ.get('VOICE', 'local')}", max_msg_size=0) as ws:
             async def reader():
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.BINARY:
@@ -46,6 +47,7 @@ async def main():
                             note("first audio")
                         got.extend(msg.data)
                         now = time.monotonic()
+                        arrivals.append((now, len(msg.data)))
                         if not replies or now - replies[-1][0] > 2.5:
                             replies.append([now, bytearray()])
                         replies[-1][0] = now
@@ -80,6 +82,31 @@ async def main():
         with wave.open(str(out.with_name(f"call_test_reply_{i}.wav")), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(bytes(pcm))
     print(f"{len(replies)} replies -> {out.with_name('call_test_reply_N.wav')}")
+    # Playback like the phone: start a reply when its first audio arrives (+ an optional head start), play at
+    # 24 kHz, and count every time the next audio isn't there yet (a gap the user hears).
+    for lead in (0.0, 0.5, 1.0):
+        gaps, gap_s, clock = 0, 0.0, None
+        for t, n in arrivals:
+            if clock is None or t - clock > 2.5:   # a new reply: playback starts `lead` after its first audio
+                clock = t + lead
+            elif t > clock + 0.02:                  # ran dry: a gap until this audio arrived
+                gaps += 1
+                gap_s += t - clock
+                clock = t
+            clock += n / 48000
+        print(f"playback with {lead:.1f}s head start: {gaps} gaps, {gap_s:.1f}s of silence")
+    import array as _array
+    pcm = _array.array("h", bytes(got))
+    run = longest = runs = 0
+    for v in pcm:  # digital silence inside the voice audio itself (>= 150 ms)
+        if abs(v) < 8:
+            run += 1
+        else:
+            if run >= 3600:
+                runs += 1
+                longest = max(longest, run)
+            run = 0
+    print(f"silent stretches inside the audio: {runs} (longest {longest / 24000:.2f}s)")
 
 
 asyncio.run(main())

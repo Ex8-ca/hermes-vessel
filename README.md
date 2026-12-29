@@ -78,6 +78,15 @@ sets it up and `hermes vessel local` connects it. Setup: [`tools/local_voice/REA
 the model: [BurtleLife/vessel-handoff-MiniCPM5-2B](https://huggingface.co/BurtleLife/vessel-handoff-MiniCPM5-2B);
 how it was built and measured: [`docs/local-voice.md`](docs/local-voice.md).
 
+**Ten voices to choose from, North American and British.** Each appears in the app's voice list with a preview in
+that voice, so you can listen first and then pick. The Local voice copies the voice and accent of a short reference
+clip (zero-shot cloning; no training). Six clips are real volunteers from openly licensed speech corpora (VCTK and
+LibriTTS-R, CC BY 4.0) and four are synthetic (Kokoro, Apache-2.0); none is a celebrity, a character or a commercial
+assistant voice. The installer downloads them from
+[BurtleLife/vessel-local-voices](https://huggingface.co/datasets/BurtleLife/vessel-local-voices) at a pinned,
+checksum-verified revision, with full credits. To add your own, put a clean 4–6 s recording (yours, or one you have
+the right to use) in the worker's `voices/` folder and list it in `voices.json`, then run `hermes vessel local`.
+
 ## The Android app
 
 One light, one tap. The light breathes while Hermes is idle, turns jade and swells with your voice while it listens, gathers orbiting sparks while Hermes works on something (with a timer, so silence never feels dead), and glows gold as it speaks. Hermes's words appear as live captions in its own typeface; tap the light to interrupt. Calls work like phone calls (Mute, End, a notification with End call), keep running with the screen off, and use a connected headset automatically. A chip shows whether your Hermes is reachable before you tap, and pairing is one tap from a link or QR code (or paste the link). Settings has your Hermes gateways (switch, add, remove) and the voice picker (with samples).

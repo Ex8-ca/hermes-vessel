@@ -88,3 +88,24 @@ The 4-bit voice model has habits; the plugin checks each second of its speech be
 - One conversation at a time per worker; a second caller is told the voice is busy.
 - The 4-bit voice sometimes slips into Chinese (caught and redone), and you may hear about a second of
   "I can't..." before it is cut.
+
+## Voices
+
+The worker speaks in the voice and accent of a reference clip (MiniCPM-o copies it zero-shot). `install.sh` puts ten
+in `voices/` (from [BurtleLife/vessel-local-voices](https://huggingface.co/datasets/BurtleLife/vessel-local-voices),
+pinned and checksum-verified: real CC BY 4.0 speakers from VCTK and LibriTTS-R, plus Kokoro synthetic voices), and
+`voices/voices.json` lists them. `hermes vessel local` then records, in each voice, the preview the app plays and
+the short filler words ("Hmm", "Okay") said at the start of a reply. Every recording is checked by Whisper and
+redone if it came out wrong. `hermes vessel local --rerecord` records them all again.
+
+- **The clip only shapes the sound.** The worker gives it to the speech decoder, not to the language model: when the
+  model heard the clip too, the 4-bit build sometimes repeated its words instead of answering. `VESSEL_REF_MODE=llm`
+  restores the old behaviour (the clip labelled as a voice sample) if you want to compare.
+- **Keep reference clips at 6 s or less.** The reference is encoded in one pass, and a 13 s clip ran a 16 GB card
+  out of memory; the worker cuts longer ones to 6 s.
+- **The model's own default clip is a Chinese speaker.** With it, English replies have a Chinese accent and drift
+  into Chinese more often. If `voices/` is empty the worker still uses that clip.
+- **Your own voice:** add `<id>.wav` (one speaker, clean, conversational, no music) and an entry
+  `{"id", "name", "accent", "kind": "real", "credit", "license"}` in `voices.json`, restart `vessel-local-voice`, then
+  run `hermes vessel local`. Only use a voice you have the right to use.
+

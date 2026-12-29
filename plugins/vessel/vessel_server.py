@@ -217,10 +217,18 @@ def _local():
     return mod
 
 
+def local_voices() -> list:
+    """The Local voices: one per reference voice on the worker (from `hermes vessel local`), else one generic."""
+    mod = _local()
+    if not mod.available():
+        return []
+    return mod.offered_voices() or [LOCAL_VOICE]
+
+
 def voices_offered() -> list:
-    """The OpenAI voices, plus the local engine when one is configured."""
+    """The OpenAI voices, plus the local engine's voices when one is configured."""
     try:
-        return VOICES + ([LOCAL_VOICE] if _local().available() else [])
+        return VOICES + local_voices()
     except Exception as exc:  # noqa: BLE001 - a broken local config must not hide the normal voices
         log.warning("local voice unavailable: %s: %s", type(exc).__name__, exc)
         return VOICES
@@ -229,8 +237,15 @@ def voices_offered() -> list:
 def normalize_voice(value: Optional[str]) -> Optional[str]:
     """A known voice id, or None (use the configured default)."""
     v = (value or "").strip().lower()
-    if v == "local":
-        return v if voices_offered()[-1] is LOCAL_VOICE else None
+    if v == "local" or v.startswith("local-"):
+        try:
+            ids = {x["id"] for x in local_voices()}
+        except Exception as exc:  # noqa: BLE001 - treated as unavailable
+            log.warning("local voice unavailable: %s: %s", type(exc).__name__, exc)
+            return None
+        if v == "local" and ids:
+            return "local"  # an app from before the voice choice: the first Local voice
+        return v if v in ids else None
     return v if v in VOICE_IDS else None
 
 
@@ -856,8 +871,8 @@ def make_app():
         if voice is None:
             return web.Response(status=404, text="Unknown voice")
         path = _data_dir() / "voices" / f"{voice}.wav"
-        if voice == "local" and not path.is_file():
-            return web.Response(status=404, text="No sample recorded for the local voice yet.")
+        if voice.startswith("local") and not path.is_file():
+            return web.Response(status=404, text="No sample recorded for this voice yet: run `hermes vessel local`.")
         async with sample_locks.setdefault(voice, asyncio.Lock()):
             if not path.is_file():
                 try:
@@ -878,7 +893,7 @@ def make_app():
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(request)
         log.info("phone connected from %s", request.headers.get("X-Forwarded-For") or request.remote)
-        if asked == "local" and voice != "local":
+        if asked.startswith("local") and voice is None:
             # Someone who picked Local picked privacy: never quietly send their voice to OpenAI instead.
             log.warning("local voice requested but unavailable; refusing the call rather than using OpenAI")
             await ws.send_json({"type": "error",  # the app shows "error" messages; it keeps this one after the close
@@ -886,8 +901,8 @@ def make_app():
                                            "Pick another voice in Settings, or check the local voice setup."})
             await ws.close()
             return ws
-        if voice == "local":
-            await _local().LocalSession(ws).run()
+        if voice is not None and voice.startswith("local"):
+            await _local().LocalSession(ws, voice).run()
         else:
             await PhoneSession(ws, voice).run()
         await ws.close()
@@ -946,7 +961,7 @@ def _print_qr(url: str) -> bool:
 
 
 def cli_local(url: Optional[str] = None, token_file: Optional[str] = None, stt: Optional[str] = None,
-              router: Optional[str] = None, off: bool = False) -> int:
+              router: Optional[str] = None, off: bool = False, force: bool = False) -> int:
     """`hermes vessel local`: write <plugin data>/local.json + the worker token, then check all three servers."""
     import getpass
     import urllib.parse
@@ -956,7 +971,7 @@ def cli_local(url: Optional[str] = None, token_file: Optional[str] = None, stt: 
     data = _data_dir()
     cfg_path, token_path = data / "local.json", data / "local_duplex_token"
     if off:
-        for p in (cfg_path, token_path):
+        for p in (cfg_path, token_path, data / "local-voices.json"):
             p.unlink(missing_ok=True)
         print("Local voice removed. Restart the Vessel server (or its service) to drop it from the voice list.")
         return 0
@@ -1009,7 +1024,18 @@ def cli_local(url: Optional[str] = None, token_file: Optional[str] = None, stt: 
         ok = ok and good
         print(f"  {'ok  ' if good else 'FAIL'} {name}: {check}{note}")
     if ok:
-        print("Local voice is ready. Restart the Vessel server (or its service); then pick Local in the app's voices.")
+        import asyncio as _asyncio
+
+        print("Recording each voice's preview and filler words in that voice (a minute or so per voice;"
+              " no call may be running)...")
+        try:
+            voices = _asyncio.run(mod.prepare_voices(say=print, force=force))
+        except Exception as exc:  # noqa: BLE001 - the voice still works without them
+            print(f"  couldn't record them ({type(exc).__name__}); run `hermes vessel local` again later.")
+            voices = []
+        names = ", ".join(str(v.get("name") or v.get("id")) for v in voices) or "the worker's default voice"
+        print(f"Local voice is ready ({names}). Restart the Vessel server (or its service); then pick one in the"
+              " app's voices.")
     else:
         print("Not all parts answered. Check they're running on the GPU box and reachable from here.")
     return 0 if ok else 1
