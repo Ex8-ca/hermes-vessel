@@ -3,6 +3,7 @@ version: 0.1.0
 description: "Give Hermes a phone as its body: a one-button realtime voice app that talks to your Hermes, on your ChatGPT sign-in."
 author: Ex8-ca
 license: MIT
+requires_hermes: ">=0.21.7"
 homepage: https://github.com/Ex8-ca/hermes-vessel
 requires_auth:
   - openai-codex
